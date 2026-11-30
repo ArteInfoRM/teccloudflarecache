@@ -79,6 +79,22 @@ class TecCloudflareCacheClient
     }
 
     /**
+     * Purges a batch of exact storefront URLs validated against the shop zone.
+     *
+     * @param string[] $urls Public resource URLs
+     *
+     * @return array Cloudflare request result
+     */
+    public function purgeFiles(array $urls)
+    {
+        if (!$urls || count($urls) > 30) {
+            return ['success' => false, 'message' => 'Invalid URL purge batch size.'];
+        }
+
+        return $this->request('POST', '/zones/' . rawurlencode($this->zoneId) . '/purge_cache', ['files' => array_values($urls)]);
+    }
+
+    /**
      * Gets the zone Cache Rules entry point and its existing rules.
      *
      * @return array{success: bool, message: string, rules?: array<int, array<string, mixed>>, ruleset?: array<string, mixed>}

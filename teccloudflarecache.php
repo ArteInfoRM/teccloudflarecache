@@ -5,7 +5,7 @@
  * @author    Tecnoacquisti.com <helpdesk@tecnoacquisti.com>
  * @copyright 2026 Tecnoacquisti.com
  * @license   https://opensource.org/licenses/AFL-3.0 Academic Free License version 3.0
- * @version   1.0.2
+ * @version   1.1.0
  */
 if (!defined('_PS_VERSION_')) {
     exit;
@@ -22,6 +22,7 @@ class Teccloudflarecache extends Module
     private const CFG_ZONE_ID = 'TECCFC_ZONE_ID';
     private const CFG_ZONE_NAME = 'TECCFC_ZONE_NAME';
     private const CFG_SYNC_WITH_PS = 'TECCFC_SYNC_WITH_PS';
+    private const CFG_RESOURCE_PURGE = 'TECCFC_RESOURCE_PURGE';
     private const CFG_BYPASS_ADMIN = 'TECCFC_BYPASS_ADMIN';
     private const CFG_BYPASS_URLS = 'TECCFC_BYPASS_URLS';
     private const CFG_MONITOR_URL = 'TECCFC_MONITOR_URL';
@@ -35,6 +36,12 @@ class Teccloudflarecache extends Module
      */
     private static $purgeHandled = false;
 
+    /** @var bool The native full clear has reached its Smarty step */
+    private static $fullClearStarted = false;
+
+    /** @var array<int, array<string, bool>> Distinct storefront URLs queued by shop */
+    private $pendingUrls = [];
+
     /**
      * Initializes module metadata.
      */
@@ -42,7 +49,7 @@ class Teccloudflarecache extends Module
     {
         $this->name = 'teccloudflarecache';
         $this->tab = 'administration';
-        $this->version = '1.0.2';
+        $this->version = '1.1.0';
         $this->author = 'Tecnoacquisti.com';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -74,6 +81,7 @@ class Teccloudflarecache extends Module
             self::CFG_ZONE_ID => '',
             self::CFG_ZONE_NAME => '',
             self::CFG_SYNC_WITH_PS => 0,
+            self::CFG_RESOURCE_PURGE => 0,
             self::CFG_BYPASS_ADMIN => 0,
             self::CFG_BYPASS_URLS => '',
             self::CFG_MONITOR_URL => '',
@@ -84,13 +92,23 @@ class Teccloudflarecache extends Module
             }
         }
 
-        foreach (['actionClearCache', 'actionAdminPerformanceSave'] as $hookName) {
-            if ((int) Hook::getIdByName($hookName) > 0 && !$this->registerHook($hookName)) {
-                return false;
-            }
+        return $this->registerCacheHooks();
+    }
+
+    /** Registers the cache signals used on new installations and upgrades. */
+    public function registerCacheHooks()
+    {
+        $hooks = [
+            'actionClearCompileCache',
+            'actionClearSf2Cache',
+            'actionProductUpdate',
+            'actionCategoryUpdate',
+        ];
+        if (class_exists('AdminPerformanceControllerCore')) {
+            $hooks[] = 'actionAdminPerformanceControllerAfter';
         }
 
-        return true;
+        return $this->registerHook($hooks);
     }
 
     /**
@@ -105,6 +123,7 @@ class Teccloudflarecache extends Module
             self::CFG_ZONE_ID,
             self::CFG_ZONE_NAME,
             self::CFG_SYNC_WITH_PS,
+            self::CFG_RESOURCE_PURGE,
             self::CFG_BYPASS_ADMIN,
             self::CFG_BYPASS_URLS,
             self::CFG_MONITOR_URL,
@@ -116,28 +135,130 @@ class Teccloudflarecache extends Module
         return parent::uninstall();
     }
 
-    /**
-     * Purges Cloudflare after PrestaShop clears its cache.
-     *
-     * @param array $params Hook parameters
-     *
-     * @return void
-     */
-    public function hookActionClearCache($params)
+    /** Detects the native full clear while the Smarty step is still on the stack. */
+    public function hookActionClearCompileCache($params)
     {
-        $this->purgeAfterPrestaShopCacheClear();
+        if (!Configuration::get(self::CFG_SYNC_WITH_PS) || self::$purgeHandled) {
+            return;
+        }
+        // The compile hook also fires on its own. Only these callers clear all caches.
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            $class = isset($frame['class']) ? $frame['class'] : '';
+            if (($frame['function'] === 'clearAllCache' && is_a($class, 'ToolsCore', true))
+                || ($frame['function'] === 'clear' && $class === 'PrestaShop\\PrestaShop\\Core\\Cache\\Clearer\\CacheClearerChain')) {
+                self::$fullClearStarted = true;
+
+                return;
+            }
+        }
     }
 
-    /**
-     * Handles a cache clear initiated from the Performance page.
-     *
-     * @param array $params Hook parameters
-     *
-     * @return void
-     */
-    public function hookActionAdminPerformanceSave($params)
+    /** Completes synchronization when the full operation reaches the Symfony cache hook. */
+    public function hookActionClearSf2Cache($params)
     {
-        $this->purgeAfterPrestaShopCacheClear();
+        if (self::$fullClearStarted) {
+            self::$fullClearStarted = false;
+            $this->purgeAfterPrestaShopCacheClear();
+        }
+    }
+
+    /** Handles the completed clear-cache action in the legacy Performance controller. */
+    public function hookActionAdminPerformanceControllerAfter($params)
+    {
+        if (isset($params['controller']) && is_object($params['controller'])
+            && is_a($params['controller'], 'AdminPerformanceControllerCore')
+            && (string) Tools::getValue('empty_smarty_cache') === '1'
+            && (string) Tools::getValue('empty_sf2_cache') === '1') {
+            $this->purgeAfterPrestaShopCacheClear();
+        }
+    }
+
+    /** Queues localized product URLs for a catalog update, including webservice writes. */
+    public function hookActionProductUpdate($params)
+    {
+        $id = isset($params['id_product']) ? $params['id_product'] : null;
+        if ((is_int($id) || is_string($id)) && Validate::isUnsignedId($id) && (int) $id > 0) {
+            $this->queueResourceUrls('product', (int) $id);
+        }
+    }
+
+    /** Queues localized category URLs after a category update. */
+    public function hookActionCategoryUpdate($params)
+    {
+        if (isset($params['category']) && $params['category'] instanceof Category && Validate::isLoadedObject($params['category'])) {
+            $this->queueResourceUrls('category', (int) $params['category']->id);
+        }
+    }
+
+    /** Collects exact public links only for enabled shops associated with the resource. */
+    private function queueResourceUrls($type, $id)
+    {
+        try {
+            $associatedShops = null;
+            foreach (Shop::getContextListShopID() as $idShop) {
+                $idShop = (int) $idShop;
+                $group = Shop::getGroupFromShop($idShop);
+                if (!Configuration::get(self::CFG_RESOURCE_PURGE, null, $group, $idShop)) {
+                    continue;
+                }
+                if ($associatedShops === null) {
+                    $resource = $type === 'product' ? new Product($id) : new Category($id);
+                    if (!Validate::isLoadedObject($resource)) {
+                        return;
+                    }
+                    $associatedShops = array_map('intval', $resource->getAssociatedShops());
+                }
+                if (!in_array($idShop, $associatedShops, true)) {
+                    continue;
+                }
+                $zone = (string) Configuration::get(self::CFG_ZONE_NAME, null, $group, $idShop);
+                foreach (Language::getLanguages(true, $idShop, true) as $idLang) {
+                    $url = $type === 'product'
+                        ? $this->context->link->getProductLink($id, null, null, null, $idLang, $idShop)
+                        : $this->context->link->getCategoryLink(new Category($id, $idLang, $idShop), null, $idLang, null, $idShop);
+                    if (!$this->isResourceUrl($url, $zone)) {
+                        continue;
+                    }
+                    if (!$this->pendingUrls) {
+                        register_shutdown_function([$this, 'flushResourceUrls']);
+                    }
+                    $this->pendingUrls[$idShop][$url] = true;
+                }
+            }
+        } catch (Throwable $exception) {
+            $this->log('Could not resolve storefront URLs for a cache purge.', 2);
+        }
+    }
+
+    /** Accepts exact HTTP storefront URLs within the configured zone. */
+    private function isResourceUrl($url, $zone)
+    {
+        if (!is_string($url) || $zone === '' || strlen($url) > 2048 || preg_match('/[\x00-\x20\x7f*\\\\]/', $url)) {
+            return false;
+        }
+        $parts = parse_url($url);
+
+        return isset($parts['scheme'], $parts['host'])
+            && in_array($parts['scheme'], ['http', 'https'], true)
+            && !array_intersect(['user', 'pass', 'port', 'fragment'], array_keys($parts))
+            && filter_var($parts['host'], FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+            && $this->isHostInZone(strtolower($parts['host']), strtolower($zone));
+    }
+
+    /** Sends unique URLs in bounded batches after catalog changes have completed. */
+    public function flushResourceUrls()
+    {
+        foreach ($this->pendingUrls as $idShop => $urls) {
+            $client = $this->getClient($idShop);
+            foreach (array_chunk(array_keys($urls), 30) as $batch) {
+                $result = $client->purgeFiles($batch);
+                if (!$result['success']) {
+                    $this->log('Cloudflare URL purge failed: ' . $result['message'], 2);
+                    break;
+                }
+            }
+        }
+        $this->pendingUrls = [];
     }
 
     /**
@@ -421,6 +542,11 @@ class Teccloudflarecache extends Module
             $errors[] = $this->l('The Zone name is invalid.');
         }
 
+        foreach ([self::CFG_SYNC_WITH_PS, self::CFG_RESOURCE_PURGE] as $key) {
+            if (!in_array(Tools::getValue($key, '0'), ['0', '1'], true)) {
+                $errors[] = $this->l('Select a valid cache synchronization setting.');
+            }
+        }
         $validatedUrls = $this->validateBypassUrls($urls, $zoneName, $errors);
         $validatedMonitorUrl = $this->validateMonitorUrl($monitorUrl, $zoneName, $errors);
         if ($errors) {
@@ -433,6 +559,7 @@ class Teccloudflarecache extends Module
         Configuration::updateValue(self::CFG_ZONE_ID, $zoneId);
         Configuration::updateValue(self::CFG_ZONE_NAME, $zoneName);
         Configuration::updateValue(self::CFG_SYNC_WITH_PS, (int) (bool) Tools::getValue('TECCFC_SYNC_WITH_PS'));
+        Configuration::updateValue(self::CFG_RESOURCE_PURGE, (int) Tools::getValue(self::CFG_RESOURCE_PURGE));
         Configuration::updateValue(self::CFG_BYPASS_ADMIN, (int) (bool) Tools::getValue('TECCFC_BYPASS_ADMIN'));
         Configuration::updateValue(self::CFG_BYPASS_URLS, implode("\n", $validatedUrls));
         Configuration::updateValue(self::CFG_MONITOR_URL, $validatedMonitorUrl);
@@ -631,11 +758,17 @@ class Teccloudflarecache extends Module
                 'legend' => ['title' => $this->l('PrestaShop cache synchronization'), 'icon' => 'icon-refresh'],
                 'input' => [[
                     'type' => 'switch',
-                    'label' => $this->l('Purge Cloudflare when PrestaShop cache is cleared'),
+                    'label' => $this->l('Purge the Cloudflare zone on a full PrestaShop cache clear'),
                     'name' => 'TECCFC_SYNC_WITH_PS',
                     'is_bool' => true,
                     'values' => [['id' => 'sync_on', 'value' => 1, 'label' => $this->l('Enabled')], ['id' => 'sync_off', 'value' => 0, 'label' => $this->l('Disabled')]],
-                    'desc' => $this->l('Cloudflare errors never block the native PrestaShop cache clear.'),
+                ], [
+                    'type' => 'switch',
+                    'label' => $this->l('Purge product and category URLs after updates'),
+                    'name' => self::CFG_RESOURCE_PURGE,
+                    'is_bool' => true,
+                    'values' => [['id' => 'resource_on', 'value' => 1, 'label' => $this->l('Enabled')], ['id' => 'resource_off', 'value' => 0, 'label' => $this->l('Disabled')]],
+                    'desc' => $this->l('Send the current page URL for each active shop language.'),
                 ]],
                 'submit' => ['title' => $this->l('Save'), 'name' => 'tec_cf_save'],
             ],
@@ -692,6 +825,7 @@ class Teccloudflarecache extends Module
             'TECCFC_TOKEN' => $token === '' ? '' : self::TOKEN_MASK . substr($token, -4),
             'TECCFC_ZONE_ID' => (string) Configuration::get(self::CFG_ZONE_ID),
             'TECCFC_ZONE_NAME' => (string) Configuration::get(self::CFG_ZONE_NAME),
+            self::CFG_RESOURCE_PURGE => (int) Configuration::get(self::CFG_RESOURCE_PURGE),
             'TECCFC_SYNC_WITH_PS' => (int) Configuration::get(self::CFG_SYNC_WITH_PS),
             'TECCFC_BYPASS_ADMIN' => (int) Configuration::get(self::CFG_BYPASS_ADMIN),
             'TECCFC_BYPASS_URLS' => (string) Configuration::get(self::CFG_BYPASS_URLS),
@@ -704,9 +838,14 @@ class Teccloudflarecache extends Module
      *
      * @return TecCloudflareCacheClient API client
      */
-    private function getClient()
+    protected function getClient($idShop = null)
     {
-        return new TecCloudflareCacheClient((string) Configuration::get(self::CFG_TOKEN), (string) Configuration::get(self::CFG_ZONE_ID));
+        $group = $idShop === null ? null : Shop::getGroupFromShop($idShop);
+
+        return new TecCloudflareCacheClient(
+            (string) Configuration::get(self::CFG_TOKEN, null, $group, $idShop),
+            (string) Configuration::get(self::CFG_ZONE_ID, null, $group, $idShop)
+        );
     }
 
     /**

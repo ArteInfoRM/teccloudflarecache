@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.0] - 2026-11-30
+
+- Restrict automatic whole-zone purges to full PrestaShop cache clears.
+- Add optional exact URL purges for product and category updates in active shop languages.
+
 ## [1.0.2] - 2026-08-24
 
 ### Fixed

@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>teccloudflarecache - README</title>
+    <title>. - README</title>
     <style>
         :root {
             color-scheme: light;
@@ -114,7 +114,7 @@
 <main>
     <div class="generated-note">Generated from the Markdown source included with the module.</div>
 <h1>Tec Cloudflare Cache</h1>
-<p>Tec Cloudflare Cache is a PrestaShop 1.7 to 9 module by Tecnoacquisti.com®. It provides Cloudflare cache purge, connection verification, safe synchronization with the PrestaShop cache-clear hook, and an optional minimal Cache Rule manager.</p>
+<p>Tec Cloudflare Cache is a PrestaShop 1.7 to 9 module by Tecnoacquisti.com®. It provides Cloudflare cache purge, connection verification, safe synchronization with full PrestaShop cache clears and individual catalog updates, and an optional minimal Cache Rule manager.</p>
 <h2>Requirements</h2>
 <ul>
 <li>PrestaShop 1.7.0 or later.</li>
@@ -129,6 +129,9 @@
 <p>The Rule Manager only creates rules identified with the <code>teccloudflarecache:</code> prefix and preserves other Cloudflare Cache Rules. Cloudflare Free allows ten Cache Rules in total; the module validates the available capacity before it submits changes.</p>
 <h2>Configuration</h2>
 <p>Enter the API Token, Zone ID, and zone name. The token is rendered as a mask after saving. Enable synchronization only after the connection test succeeds.</p>
+<h3>Cache synchronization</h3>
+<p>The full-clear switch follows the <strong>Clear cache</strong> action on the Performance page and the native full cache clearer. Clearing a single Smarty template, clearing compiled files alone, or saving performance settings leaves the zone intact. The manual <strong>Purge everything</strong> button remains available independently.</p>
+<p>A separate switch enables exact URL purges after product and category updates, including product writes through the webservice. It defaults to off, including on upgrade. Each affected shop sends its current canonical page URLs for its active languages within its configured zone. Repeated URLs in the same request are grouped. Generic invalidations without an identifiable public resource are skipped. Previous slugs, filtered pages, related listings and variants with custom Cloudflare cache keys are outside this URL set.</p>
 <h3>Cache status monitoring</h3>
 <p>The Test storefront cache action reads the <code>CF-Cache-Status</code> and <code>Age</code> response headers. For a local Docker installation, the PrestaShop hostname may not be proxied through Cloudflare. In that case, set Cache status URL to an absolute, public URL in the selected Cloudflare zone, for example:</p>
 <pre><code>https://www.example.com/</code></pre>
