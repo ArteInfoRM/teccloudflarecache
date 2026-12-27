@@ -5,7 +5,7 @@
  * @author    Tecnoacquisti.com <helpdesk@tecnoacquisti.com>
  * @copyright 2026 Tecnoacquisti.com
  * @license   https://opensource.org/licenses/AFL-3.0 Academic Free License version 3.0
- * @version   1.1.0
+ * @version   1.2.0
  */
 if (!defined('_PS_VERSION_')) {
     exit;
@@ -49,7 +49,7 @@ class Teccloudflarecache extends Module
     {
         $this->name = 'teccloudflarecache';
         $this->tab = 'administration';
-        $this->version = '1.1.0';
+        $this->version = '1.2.0';
         $this->author = 'Tecnoacquisti.com';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -138,7 +138,7 @@ class Teccloudflarecache extends Module
     /** Detects the native full clear while the Smarty step is still on the stack. */
     public function hookActionClearCompileCache($params)
     {
-        if (!Configuration::get(self::CFG_SYNC_WITH_PS) || self::$purgeHandled) {
+        if (self::$purgeHandled) {
             return;
         }
         // The compile hook also fires on its own. Only these callers clear all caches.
@@ -321,36 +321,94 @@ class Teccloudflarecache extends Module
      */
     private function purgeAfterPrestaShopCacheClear()
     {
-        if (self::$purgeHandled || !(bool) Configuration::get(self::CFG_SYNC_WITH_PS)) {
+        if (self::$purgeHandled) {
             return;
         }
 
         self::$purgeHandled = true;
-        $result = $this->purgeCloudflare('prestashop-cache-clear');
-        if (!$result['success']) {
-            $this->log('Cloudflare purge skipped or failed: ' . $result['message'], 2);
+        try {
+            $this->purgeCloudflare('prestashop-cache-clear');
+        } catch (Throwable $exception) {
+            $this->log('Could not resolve the cache purge scope.', 2);
         }
     }
 
     /**
-     * Requests a full zone purge and records a safe status message.
+     * Resolve active shops without changing the current back-office context.
      *
-     * @param string $source Origin of the purge request
+     * @return int[]
+     */
+    private function getPurgeShopIds()
+    {
+        $associations = Shop::getShopById((int) $this->id, 'id_module', 'module');
+
+        return array_intersect(
+            Shop::getContextListShopID(),
+            Shop::getShops(true, null, true),
+            array_column($associations ?: [], 'id_shop')
+        );
+    }
+
+    /**
+     * Share one result per zone while recording each participating shop separately.
+     *
+     * @param string $source Manual action or full PrestaShop cache clear
      *
      * @return array{success: bool, message: string}
      */
     private function purgeCloudflare($source)
     {
-        if (!$this->isCloudflareConfigured()) {
+        $results = [];
+        $failed = [];
+        foreach ($this->getPurgeShopIds() as $idShop) {
+            $idShop = (int) $idShop;
+            try {
+                $group = Shop::getGroupFromShop($idShop);
+                if ($source !== 'manual' && !Configuration::get(self::CFG_SYNC_WITH_PS, null, $group, $idShop)) {
+                    continue;
+                }
+
+                $zone = (string) Configuration::get(self::CFG_ZONE_ID, null, $group, $idShop);
+                $token = (string) Configuration::get(self::CFG_TOKEN, null, $group, $idShop);
+                if ($zone === '' && $token === '' && $source === 'manual') {
+                    continue;
+                }
+
+                if (!preg_match('/^[a-f0-9]{32}$/D', $zone) || !preg_match('/^[A-Za-z0-9._~-]{20,300}$/D', $token)) {
+                    $result = ['success' => false, 'message' => 'Missing or invalid zone credentials.'];
+                } else {
+                    if (!isset($results[$zone])) {
+                        try {
+                            $results[$zone] = $this->getClient($idShop)->purgeEverything();
+                        } catch (Throwable $exception) {
+                            $results[$zone] = ['success' => false, 'message' => 'Cloudflare request failed.'];
+                        }
+                    }
+                    $result = $results[$zone];
+                }
+
+                $status = $source . ': ' . ($result['success'] ? 'success' : 'failed') . ' - ' . $result['message'];
+                if (!Configuration::updateValue(self::CFG_LAST_STATUS, $status, false, $group, $idShop)) {
+                    $this->log('Could not record purge status for shop ' . $idShop, 2);
+                }
+                $this->log('Shop ' . $idShop . ' purge ' . $status, $result['success'] ? 1 : 2);
+                if (!$result['success']) {
+                    $failed[] = $idShop;
+                }
+            } catch (Throwable $exception) {
+                $failed[] = $idShop;
+                $this->log('Could not process cache purge for shop ' . $idShop, 2);
+            }
+        }
+
+        if ($failed) {
+            return ['success' => false, 'message' => $this->l('Check the last status for shop IDs: ') . implode(', ', $failed)];
+        }
+        if (!$results) {
             return ['success' => false, 'message' => $this->l('API token or Zone ID is not configured.')];
         }
 
-        $result = $this->getClient()->purgeEverything();
-        $status = $source . ': ' . ($result['success'] ? 'success' : 'failed') . ' - ' . $result['message'];
-        Configuration::updateValue(self::CFG_LAST_STATUS, $status);
-        $this->log('Cloudflare purge ' . $status, $result['success'] ? 1 : 2);
-
-        return $result;
+        return ['success' => true, 'message' => 'Cloudflare accepted the purge request.'];
     }
 
     /**
@@ -805,7 +863,9 @@ class Teccloudflarecache extends Module
         return [
             'form' => [
                 'legend' => ['title' => $this->l('Cache purge'), 'icon' => 'icon-trash'],
-                'description' => $this->l('Last status: ') . ((string) Configuration::get(self::CFG_LAST_STATUS) ?: $this->l('No Cloudflare operation has been recorded.')),
+                'description' => Shop::isFeatureActive() && Shop::getContext() !== Shop::CONTEXT_SHOP
+                    ? $this->l('Purge everything clears all configured zones in the selected shops, even when automatic synchronization is off. Select a single shop to see its last status.')
+                    : $this->l('Last status: ') . ((string) Configuration::get(self::CFG_LAST_STATUS) ?: $this->l('No Cloudflare operation has been recorded.')),
                 'submit' => ['title' => $this->l('Purge everything'), 'name' => 'tec_cf_purge', 'class' => 'btn btn-warning'],
                 'buttons' => [['title' => $this->l('Test storefront cache'), 'name' => 'tec_cf_monitor', 'type' => 'submit', 'icon' => 'process-icon-refresh']],
             ],

@@ -1,12 +1,12 @@
 # Tec Cloudflare Cache
 
-Tec Cloudflare Cache is a PrestaShop 1.7 to 9 module by Tecnoacquisti.com®.
+Tec Cloudflare Cache is a module by Tecnoacquisti.com® for PrestaShop 1.7.x / 8.x / 9.x.
 It provides Cloudflare cache purge, connection verification, safe synchronization
 with full PrestaShop cache clears and individual catalog updates, and an optional minimal Cache Rule manager.
 
 ## Requirements
 
-- PrestaShop 1.7.0 or later.
+- PrestaShop 1.7.x / 8.x / 9.x (minimum 1.7.0).
 - A Cloudflare API Token scoped to the selected zone.
 - `Zone > Zone > Read` to verify the selected zone.
 - `Zone > Cache Purge > Edit` for purge operations.
@@ -37,6 +37,18 @@ The full-clear switch follows the **Clear cache** action on the Performance page
 and the native full cache clearer. Clearing a single Smarty template, clearing
 compiled files alone, or saving performance settings leaves the zone intact.
 The manual **Purge everything** button remains available independently.
+
+In multistore, select each shop separately to save its token and Zone ID and
+test the connection. PrestaShop configuration inheritance still applies.
+Leave global credentials empty when shops use separate zones.
+
+- A full PrestaShop cache clear targets active shops in the selected shop,
+  group or all-shops context where the module and full-clear switch are enabled.
+- Manual **Purge everything** targets configured shops in the same scope even
+  when automatic synchronization is off. Select one shop to limit the action.
+- A shared zone receives one request using the first eligible shop's credentials.
+  A zone purge affects every site in that zone. A failure does not stop other
+  zones. Select a shop to review its last purge status.
 
 A separate switch enables exact URL purges after product and category updates,
 including product writes through the webservice. It defaults to off, including

@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.2.0] - 2026-12-27
+
+- Purge each distinct Cloudflare zone in the selected multistore context on full cache clears and manual purges.
+- Respect per-shop synchronization settings, record individual results and continue after a zone failure.
+
 ## [1.1.0] - 2026-11-30
 
 - Restrict automatic whole-zone purges to full PrestaShop cache clears.
